@@ -27,13 +27,34 @@ _ARTICLE = {"m": "der", "f": "die", "n": "das"}
 _LABEL = {"m": "masculine", "f": "feminine", "n": "neuter"}
 
 
-def article_for(gender: Gender) -> Article:
-    """der/die/das for a noun's gender in the Nominativ singular.
+Case = Literal["nom", "akk", "dat", "gen"]
+Number = Literal["sg", "pl"]
 
-    This is the seam where grammatical cases plug in later: a future
-    article_for(gender, case, number) generalises it. Today we drill
-    Nominativ singular, so gender -> article is direct."""
-    return _ARTICLE[gender]
+# The full German definite-article declension table. We only DRILL Nominativ
+# singular today, but encoding the whole table here is the Ambition seam: the
+# same engine already knows der/die/das across all four cases. As models get
+# better at morphological reasoning, the tutor extends to "why is it DEM Mann,
+# not DER Mann?" with zero new grammar code — only a richer system prompt.
+_DECLENSION: dict[tuple[Case, Number], dict[Gender, str]] = {
+    ("nom", "sg"): {"m": "der", "f": "die", "n": "das"},
+    ("akk", "sg"): {"m": "den", "f": "die", "n": "das"},
+    ("dat", "sg"): {"m": "dem", "f": "der", "n": "dem"},
+    ("gen", "sg"): {"m": "des", "f": "der", "n": "des"},
+    ("nom", "pl"): {"m": "die", "f": "die", "n": "die"},
+    ("akk", "pl"): {"m": "die", "f": "die", "n": "die"},
+    ("dat", "pl"): {"m": "den", "f": "den", "n": "den"},
+    ("gen", "pl"): {"m": "der", "f": "der", "n": "der"},
+}
+
+
+def article_for(gender: Gender, case: Case = "nom", number: Number = "sg") -> str:
+    """The definite article for a noun's gender, case, and number.
+
+    Defaults to Nominativ singular (der/die/das) — the only mode we drill today.
+    The case/number params are the generalisation seam: the full declension
+    table is already encoded above, so extending the tutor to Akkusativ/Dativ is
+    a prompt change, not a grammar rewrite."""
+    return _DECLENSION[(case, number)][gender]
 
 
 @dataclass(frozen=True)

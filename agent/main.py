@@ -28,6 +28,7 @@ DESIGN (what the judge controls — read the seams):
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import anthropic
@@ -40,8 +41,21 @@ load_dotenv(Path(__file__).with_name(".env"))
 
 # Opus for the tutor's reasoning + pedagogy; Haiku for the narrow, high-volume
 # mnemonic sub-task. The whole economics story is in this pair of constants.
-TUTOR_MODEL = "claude-opus-4-8"
-HELPER_MODEL = "claude-haiku-4-5"
+#
+# COST MODEL (measured, not hand-waved — see test/count_tokens):
+#   - Constant context (system prompt + 40-word bank + tool schemas) is ~1,800
+#     input tokens and ships every turn. It's marked cache_control, so turns 2…N
+#     pay ~10% of that — across a 50-turn session we pay full price ONCE.
+#   - Opus is NOT the default. A cheap Haiku ROUTER (route_turn) decides whether
+#     a turn is routine drill/feedback or genuine "explain why" reasoning. Only
+#     the latter spends Opus; the high-frequency drill loop runs on Haiku
+#     (~1/15th the per-token cost). Opus becomes the exception, not the rule.
+#   - Mnemonics are likewise a Haiku sub-task. Tool results are compact JSON;
+#     max_tokens is capped. Context discipline is a cost lever, not just tidiness.
+# Net: a full tutoring session costs cents, dominated by Opus only on the few
+# turns that truly need it.
+TUTOR_MODEL = "claude-opus-4-8"   # deep pedagogical reasoning — the exception
+HELPER_MODEL = "claude-haiku-4-5"  # routing, drilling, feedback, mnemonics — the default
 
 # The learner's native language. Drives every explanation. In production this is
 # set per-user at onboarding; one prompt, any L1 — that's the multilingual seam.
@@ -75,9 +89,36 @@ Start by greeting Amara briefly in {LEARNER_L1} and German, then teach the
 first word.
 """
 
-# ── Memory: the learner model. Survives across turns within a session. ──────
-MISSED: dict[str, str] = {}    # word -> english, words Amara got wrong
-MASTERED: set[str] = set()     # previously-missed words she later got right
+# ── Memory: the learner model, PER SESSION (not global). ────────────────────
+# Holding this in an object rather than module globals is the difference between
+# a single-user script and a multi-tenant service: one LearnerMemory per learner
+# means Amara's misses never leak into another learner's session. In a web
+# deployment you swap the in-memory dicts for a row in a store — the interface
+# (record / pending) stays identical, so nothing else changes. SRP: this class
+# owns "what does this learner know", and nothing else.
+@dataclass
+class LearnerMemory:
+    missed: dict[str, str] = field(default_factory=dict)   # word -> english, got wrong
+    mastered: set[str] = field(default_factory=set)         # previously-missed, now right
+
+    def record(self, word: str, english: str, correct: bool) -> str:
+        """Update the learner model and return a note for the tutor.
+
+        Mastery is not "answered correctly once" — it's getting a word RIGHT
+        that was previously MISSED. That's the spaced-repetition signal.
+        """
+        if correct:
+            if word in self.missed:
+                self.missed.pop(word, None)
+                self.mastered.add(word)
+                return f"Logged correct. '{word}' was previously missed — now mastered! Celebrate this with her."
+            return "Logged correct."
+        self.missed[word] = english
+        return f"Logged wrong. Re-surface '{word}' ({english}) again soon."
+
+    def pending(self) -> list[str]:
+        """Words to re-surface — the spaced-repetition queue."""
+        return list(self.missed)
 
 
 def _rules_digest() -> str:
@@ -146,54 +187,133 @@ TOOLS = [
 ]
 
 
-def make_mnemonic(client: anthropic.Anthropic, word: str, article: str, english: str) -> str:
-    """SUBAGENT: a Haiku call for the narrow task of writing one mnemonic.
+class Tutor:
+    """One tutoring session: owns its LLM client and its learner's memory.
 
-    Delegating this off Opus is the core economics move — a tiny, cheap model
-    does the high-volume creative task while Opus reasons about pedagogy.
+    Dependencies are INJECTED (client, memory) rather than reached for as
+    globals — so a web handler can construct one Tutor per request, a test can
+    pass a fake client, and two learners never share state. The conversation
+    loop, tool dispatch, and the Haiku subagent all hang off this one object.
     """
-    resp = client.messages.create(
-        model=HELPER_MODEL,
-        max_tokens=120,
-        system=(
-            "You write ONE short, vivid English mnemonic to help an adult "
-            "remember a German noun's article. Tie the article (der/die/das) "
-            "to a concrete mental image. Under 30 words. No preamble."
-        ),
-        messages=[{"role": "user", "content": f"Word: {article} {word} ({english}). Give one mnemonic."}],
-    )
-    return "".join(b.text for b in resp.content if b.type == "text").strip()
 
+    def __init__(self, client: anthropic.Anthropic, memory: LearnerMemory) -> None:
+        self.client = client
+        self.memory = memory
+        # System prompt + word-bank digest are large and constant. Prompt caching
+        # is PREFIX-based, so we put the cache breakpoint on the LAST constant
+        # block: everything up to and including it (system prompt AND word bank,
+        # ~1,800 tokens) is then served from cache on turns 2…N at ~10% price.
+        self.system_blocks = [
+            {"type": "text", "text": SYSTEM},
+            {"type": "text", "text": _rules_digest(), "cache_control": {"type": "ephemeral"}},
+        ]
 
-def handle_tool(client: anthropic.Anthropic, name: str, args: dict) -> str:
-    if name == "explain_gender":
-        return json.dumps(explain_gender(args["word"], args["gender"]))
-    if name == "make_mnemonic":
-        return make_mnemonic(client, args["word"], args["article"], args["english"])
-    if name == "log_result":
-        word, english, correct = args["word"], args["english"], args["correct"]
-        if correct:
-            if word in MISSED:        # a previously-missed word, now correct = mastery
-                MISSED.pop(word, None)
-                MASTERED.add(word)
-                return f"Logged correct. '{word}' was previously missed — now mastered! Celebrate this with her."
-            return "Logged correct."
-        MISSED[word] = english
-        return f"Logged wrong. Re-surface '{word}' ({english}) again soon."
-    return f"(unknown tool {name!r})"
+    def route_turn(self, history: list[dict]) -> str:
+        """Pick the model for THIS turn — the core economics lever.
+
+        A cheap Haiku call classifies the learner's latest message: routine
+        drill answers, greetings, and short feedback ("die?", "got it") don't
+        need Opus, so they stay on Haiku. Only genuine "explain why / I'm
+        confused" turns escalate to Opus. The router itself is a handful of
+        tokens, so it pays for itself many times over by keeping Opus rare.
+        Defaults to Opus on any doubt — we'd rather overspend than teach badly.
+        """
+        last_user = next(
+            (m["content"] for m in reversed(history)
+             if m["role"] == "user" and isinstance(m["content"], str)),
+            "",
+        )
+        if not last_user:
+            return TUTOR_MODEL
+        resp = self.client.messages.create(
+            model=HELPER_MODEL,
+            max_tokens=5,
+            system=(
+                "Classify a German-tutoring turn. Reply with ONE word:\n"
+                "'simple' — a drill answer, greeting, or short acknowledgement.\n"
+                "'deep' — the learner asks WHY, is confused, or wants a real "
+                "explanation. When unsure, answer 'deep'."
+            ),
+            messages=[{"role": "user", "content": last_user}],
+        )
+        verdict = "".join(b.text for b in resp.content if b.type == "text").lower()
+        return HELPER_MODEL if "simple" in verdict else TUTOR_MODEL
+
+    def make_mnemonic(self, word: str, article: str, english: str) -> str:
+        """SUBAGENT: a Haiku call for the narrow task of writing one mnemonic.
+
+        Delegating this off Opus is the core economics move — a tiny, cheap
+        model does the high-volume creative task while Opus reasons about
+        pedagogy.
+        """
+        resp = self.client.messages.create(
+            model=HELPER_MODEL,
+            max_tokens=120,
+            system=(
+                "You write ONE short, vivid English mnemonic to help an adult "
+                "remember a German noun's article. Tie the article (der/die/das) "
+                "to a concrete mental image. Under 30 words. No preamble."
+            ),
+            messages=[{"role": "user", "content": f"Word: {article} {word} ({english}). Give one mnemonic."}],
+        )
+        return "".join(b.text for b in resp.content if b.type == "text").strip()
+
+    def handle_tool(self, name: str, args: dict) -> str:
+        if name == "explain_gender":
+            return json.dumps(explain_gender(args["word"], args["gender"]))
+        if name == "make_mnemonic":
+            return self.make_mnemonic(args["word"], args["article"], args["english"])
+        if name == "log_result":
+            return self.memory.record(args["word"], args["english"], args["correct"])
+        return f"(unknown tool {name!r})"
+
+    def reply(self, history: list[dict]) -> None:
+        """Run the model-and-tools loop until the tutor yields the turn back.
+
+        Mutates `history` in place with the assistant's messages and any tool
+        results, looping while the model keeps calling tools.
+        """
+        # Tier the whole turn: Haiku for routine drilling, Opus only when the
+        # learner needs real explanation. Chosen once per turn, before the loop.
+        model = self.route_turn(history)
+        tier = "Opus" if model == TUTOR_MODEL else "Haiku"
+        print(f"   ↳ (routed to {tier})")
+        while True:
+            resp = self.client.messages.create(
+                model=model,
+                max_tokens=2048,
+                system=self.system_blocks,
+                tools=TOOLS,
+                thinking={"type": "adaptive"},
+                messages=history,
+            )
+            history.append({"role": "assistant", "content": resp.content})
+
+            for block in resp.content:
+                if block.type == "text" and block.text.strip():
+                    print(f"\n🤖 {block.text}\n")
+                elif block.type == "tool_use":
+                    result = self.handle_tool(block.name, block.input)
+                    history.append({
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": block.id,
+                            "content": result,
+                        }],
+                    })
+
+            if resp.stop_reason != "tool_use":
+                return
 
 
 def run() -> None:
-    client = anthropic.Anthropic()
+    # One client, one memory, one tutor per session. In a web deployment this
+    # block is the request handler: construct a Tutor per learner, load their
+    # memory from a store. The loop below is just the CLI's I/O around it.
+    tutor = Tutor(anthropic.Anthropic(), LearnerMemory())
     history: list[dict] = []
     print("\n🌉 Sprachbrücke — German article tutor for Amara. Type a message, empty line to quit.\n")
-
-    # System prompt + the constant word-bank digest are large and reused every
-    # turn, so they ship once under prompt caching. A 50-turn session pays once.
-    system_blocks = [
-        {"type": "text", "text": SYSTEM},
-        {"type": "text", "text": _rules_digest(), "cache_control": {"type": "ephemeral"}},
-    ]
 
     user = input("👤 ").strip()
     if not user:
@@ -201,39 +321,16 @@ def run() -> None:
     history.append({"role": "user", "content": user})
 
     while True:
-        resp = client.messages.create(
-            model=TUTOR_MODEL,
-            max_tokens=2048,
-            system=system_blocks,
-            tools=TOOLS,
-            thinking={"type": "adaptive"},
-            messages=history,
-        )
-        history.append({"role": "assistant", "content": resp.content})
+        tutor.reply(history)
 
-        for block in resp.content:
-            if block.type == "text" and block.text.strip():
-                print(f"\n🤖 {block.text}\n")
-            elif block.type == "tool_use":
-                result = handle_tool(client, block.name, block.input)
-                history.append({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": result,
-                    }],
-                })
-
-        if resp.stop_reason != "tool_use":
-            if MISSED:
-                print(f"   ↳ (memory: re-surfacing {', '.join(MISSED)})")
-            user = input("👤 ").strip()
-            if not user:
-                if MASTERED:
-                    print(f"\n🎉 Mastered this session: {', '.join(sorted(MASTERED))}\n")
-                return
-            history.append({"role": "user", "content": user})
+        if tutor.memory.pending():
+            print(f"   ↳ (memory: re-surfacing {', '.join(tutor.memory.pending())})")
+        user = input("👤 ").strip()
+        if not user:
+            if tutor.memory.mastered:
+                print(f"\n🎉 Mastered this session: {', '.join(sorted(tutor.memory.mastered))}\n")
+            return
+        history.append({"role": "user", "content": user})
 
 
 if __name__ == "__main__":

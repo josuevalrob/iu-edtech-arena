@@ -120,7 +120,7 @@ def _match(word: str) -> Rule | None:
     return None
 
 
-def explain_gender(word: str, gender: Gender) -> dict:
+def explain_gender(word: str, gender: Gender, case: Case = "nom") -> dict:
     """Ground-truth explanation of WHY a German noun has its gender.
 
     The `gender` argument is what the *model* believes. We never take it on
@@ -133,8 +133,13 @@ def explain_gender(word: str, gender: Gender) -> dict:
       2. The suffix/prefix rules — once the gender is correct, these explain
          *why* it's that gender, or honestly admit there's no pattern.
 
-    Returns the (corrected) article, whether the model had it right, a
-    `has_rule` flag, and a one-line reason in plain language.
+    `case` (nom/akk/dat/gen) selects the declined article from the table that's
+    already encoded above — so the tutor can answer "why DEM Mann, not DER Mann?"
+    with NO new grammar code. Defaults to Nominativ, so existing callers are
+    unchanged. This is the Ambition seam made live.
+
+    Returns the (corrected) article for the requested case, whether the model had
+    the gender right, a `has_rule` flag, and a one-line reason.
     """
     truth = _TRUTH.get(word.lower())
     corrected = truth is not None and truth != gender
@@ -153,7 +158,8 @@ def explain_gender(word: str, gender: Gender) -> dict:
 
     return {
         "word": word,
-        "article": article_for(gender),
+        "case": case,
+        "article": article_for(gender, case),   # declined for the requested case
         "gender": _LABEL[gender],
         "has_rule": has_rule,
         "corrected": corrected,   # True iff the model's claimed gender was wrong

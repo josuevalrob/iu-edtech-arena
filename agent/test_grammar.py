@@ -74,3 +74,13 @@ def test_case_declension_seam():
     assert article_for("m", "dat", "sg") == "dem"   # dem Mann
     assert article_for("f", "dat", "sg") == "der"   # der Frau
     assert article_for("n", "gen", "sg") == "des"   # des Kindes
+
+
+def test_explain_gender_exposes_case():
+    # The seam is now LIVE through the tool: ask for a case, get the declined
+    # article — with no new grammar code, just the existing table.
+    r = explain_gender("Tisch", "m", case="dat")     # dem Tisch
+    assert r["case"] == "dat"
+    assert r["article"] == "dem"
+    # And it still defaults to Nominativ for existing callers.
+    assert explain_gender("Tisch", "m")["article"] == "der"

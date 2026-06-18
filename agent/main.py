@@ -160,6 +160,11 @@ TOOLS = [
             "properties": {
                 "word": {"type": "string", "description": "The German noun, capitalised (e.g. 'Wohnung')."},
                 "gender": {"type": "string", "enum": ["m", "f", "n"], "description": "Its gender: m, f, or n."},
+                "case": {
+                    "type": "string",
+                    "enum": ["nom", "akk", "dat", "gen"],
+                    "description": "Grammatical case for the article. Defaults to 'nom' (der/die/das). Use akk/dat/gen when the learner asks about a noun inside a sentence — e.g. 'dem Mann' (dat) vs 'der Mann' (nom).",
+                },
             },
             "required": ["word", "gender"],
         },
@@ -275,7 +280,7 @@ class Tutor:
 
     def handle_tool(self, name: str, args: dict) -> str:
         if name == "explain_gender":
-            return json.dumps(explain_gender(args["word"], args["gender"]))
+            return json.dumps(explain_gender(args["word"], args["gender"], args.get("case", "nom")))
         if name == "make_mnemonic":
             return self.make_mnemonic(args["word"], args["article"], args["english"])
         if name == "log_result":

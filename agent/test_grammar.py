@@ -41,6 +41,33 @@ def test_no_rule_is_honest_not_invented():
     assert "memoriz" in r["reason"].lower()
 
 
+def test_wrong_gender_is_corrected_not_rubber_stamped():
+    # The thesis of the whole architecture: the model can hallucinate a gender,
+    # but the deterministic floor catches it. Brot is neuter; if the model
+    # claims it's feminine, explain_gender must OVERRIDE the claim using the
+    # word bank — not meekly return "no rule, memorize it" for the wrong gender.
+    r = explain_gender("Brot", "f")          # model wrongly thinks "die Brot"
+    assert r["corrected"] is True
+    assert r["article"] == "das"             # corrected to the truth
+    assert r["gender"] == "neuter"
+    assert "Correction" in r["reason"]
+
+
+def test_correct_gender_is_not_flagged_as_corrected():
+    # The honest counterpart: when the model is RIGHT, we must not cry wolf.
+    r = explain_gender("Brot", "n")
+    assert r["corrected"] is False
+
+
+def test_unknown_word_falls_back_to_claim():
+    # For a word not in the bank we have no truth to override with, so we trust
+    # the claim and lean on the rule engine — but never falsely flag a correction.
+    r = explain_gender("Freiheit", "f")      # not in WORDS, but -heit rule applies
+    assert r["corrected"] is False
+    assert r["has_rule"] is True
+    assert r["article"] == "die"
+
+
 def test_case_declension_seam():
     # The Ambition seam: the full table is already correct across cases.
     assert article_for("m", "akk", "sg") == "den"   # den Mann

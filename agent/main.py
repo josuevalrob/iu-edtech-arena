@@ -42,14 +42,22 @@ load_dotenv(Path(__file__).with_name(".env"))
 # Opus for the tutor's reasoning + pedagogy; Haiku for the narrow, high-volume
 # mnemonic sub-task. The whole economics story is in this pair of constants.
 #
-# COST MODEL (measured, not hand-waved — see test/count_tokens):
-#   - Constant context (system prompt + 40-word bank + tool schemas) is ~1,800
-#     input tokens and ships every turn. It's marked cache_control, so turns 2…N
-#     pay ~10% of that — across a 50-turn session we pay full price ONCE.
+# COST MODEL (the levers, and their honest trade-offs):
+#   - Constant context (system prompt + 40-word bank + tool schemas) is on the
+#     order of ~1.8k input tokens and ships every turn. It's marked cache_control,
+#     so turns 2…N read it from cache at ~10% price — a 50-turn session pays
+#     full price once. Run `python -m count_tokens` (below) to measure it live.
 #   - Opus is NOT the default. A cheap Haiku ROUTER (route_turn) decides whether
 #     a turn is routine drill/feedback or genuine "explain why" reasoning. Only
 #     the latter spends Opus; the high-frequency drill loop runs on Haiku
 #     (~1/15th the per-token cost). Opus becomes the exception, not the rule.
+#   - The router is NOT free: it adds one ~5-token Haiku call per turn. That's
+#     deliberate — a few Haiku tokens to gate a possible Opus turn pays for
+#     itself many times over the moment it routes one turn away from Opus.
+#   - Caching is per-model: a turn routed to Haiku and one routed to Opus warm
+#     SEPARATE caches. In a real drill-heavy session most turns are Haiku, so its
+#     cache stays hot; Opus's is colder but rare. We accept that fragmentation
+#     because the router saves far more than the occasional cold Opus prefix costs.
 #   - Mnemonics are likewise a Haiku sub-task. Tool results are compact JSON;
 #     max_tokens is capped. Context discipline is a cost lever, not just tidiness.
 # Net: a full tutoring session costs cents, dominated by Opus only on the few
@@ -76,8 +84,12 @@ How you teach:
   `explain_gender` tool to get the real, verified rule, then put it in Amara's
   words. If the tool says there is no rule, tell her honestly that this one must
   be memorized; do not invent a pattern.
-- Anchor every explanation in {LEARNER_L1}: translate the German word, compare
-  to how {LEARNER_L1} handles gender, and give the key German terms she needs.
+- Anchor every explanation in {LEARNER_L1}. For each word: (a) translate it, and
+  (b) give the explicit gender contrast with {LEARNER_L1} — state the word's
+  gender in {LEARNER_L1} and warn when it differs from German, because Amara's
+  instinct will be to carry her L1 gender over. E.g. "молоко (milk) is NEUTER in
+  Ukrainian, but in German it's die Milch — FEMININE. Don't trust your L1 here."
+  This L1-interference warning is the single most useful thing you do for her.
 - When a word is a pure-memory word (no rule), call `make_mnemonic` to get a
   vivid memory hook for her.
 - Be concise and encouraging. One word at a time. Celebrate progress, especially
@@ -134,11 +146,14 @@ TOOLS = [
     {
         "name": "explain_gender",
         "description": (
-            "Get the VERIFIED reason a German noun has its gender (der/die/das). "
-            "Call this BEFORE explaining any word's gender to the learner — it "
-            "returns the real grammatical rule or an honest 'no rule, memorize "
-            "it'. Never state a gender rule without calling this first; German "
-            "gender is easy to get wrong from memory."
+            "Get the VERIFIED gender and reason for a German noun (der/die/das). "
+            "Call this BEFORE telling the learner any word's gender — pass your "
+            "best guess of the gender; the tool checks it against the verified "
+            "word bank and CORRECTS you if you're wrong (returns corrected=true "
+            "with the real gender). It also returns the real suffix rule or an "
+            "honest 'no rule, memorize it'. This tool is the source of truth — if "
+            "it corrects you, trust it over your own memory and tell the learner "
+            "the corrected gender. Never state a gender without calling this first."
         ),
         "input_schema": {
             "type": "object",

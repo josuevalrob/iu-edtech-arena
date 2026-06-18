@@ -20,8 +20,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from words import WORDS
+
 Gender = Literal["m", "f", "n"]
 Article = Literal["der", "die", "das"]
+
+# The word bank is the FIRST line of ground truth: the verified gender of every
+# noun we teach, keyed by lowercase word. The model may pass us a gender, but we
+# never trust it over this — that's what stops a hallucinated der/die/das from
+# reaching the learner. (See explain_gender's correction path below.)
+_TRUTH: dict[str, Gender] = {w.lower(): g for (w, g, _en) in WORDS}
 
 _ARTICLE = {"m": "der", "f": "die", "n": "das"}
 _LABEL = {"m": "masculine", "f": "feminine", "n": "neuter"}
@@ -115,24 +123,39 @@ def _match(word: str) -> Rule | None:
 def explain_gender(word: str, gender: Gender) -> dict:
     """Ground-truth explanation of WHY a German noun has its gender.
 
-    Returns the article, a confidence flag, and a one-line reason. When a
-    strong suffix/prefix rule applies, `has_rule` is True and `reason` is the
-    rule. When nothing applies, `has_rule` is False and we say so honestly —
-    the learner should memorize it rather than trust a fake pattern.
+    The `gender` argument is what the *model* believes. We never take it on
+    faith — that belief is exactly what hallucinates. Ground truth comes from
+    two deterministic sources, in order:
+
+      1. The word bank (`WORDS`) — the verified gender of every noun we teach.
+         If the model's claimed gender disagrees, we OVERRIDE it and flag the
+         correction, so a wrong der/die/das never reaches the learner.
+      2. The suffix/prefix rules — once the gender is correct, these explain
+         *why* it's that gender, or honestly admit there's no pattern.
+
+    Returns the (corrected) article, whether the model had it right, a
+    `has_rule` flag, and a one-line reason in plain language.
     """
+    truth = _TRUTH.get(word.lower())
+    corrected = truth is not None and truth != gender
+    gender = truth or gender   # the bank wins; fall back to the claim if unknown
+
     rule = _match(word)
-    if rule and rule.gender == gender:
-        return {
-            "word": word,
-            "article": article_for(gender),
-            "gender": _LABEL[gender],
-            "has_rule": True,
-            "reason": rule.explain,
-        }
+    has_rule = rule is not None and rule.gender == gender
+
+    if corrected:
+        reason = f"Correction: {word} is actually {_LABEL[gender]} → {article_for(gender)} {word}. "
+        reason += rule.explain if has_rule else "No strong pattern — memorize this one."
+    elif has_rule:
+        reason = rule.explain
+    else:
+        reason = f"No strong pattern applies — this {_LABEL[gender]} noun is best memorized with its article."
+
     return {
         "word": word,
         "article": article_for(gender),
         "gender": _LABEL[gender],
-        "has_rule": False,
-        "reason": f"No strong pattern applies — this {_LABEL[gender]} noun is best memorized with its article.",
+        "has_rule": has_rule,
+        "corrected": corrected,   # True iff the model's claimed gender was wrong
+        "reason": reason,
     }
